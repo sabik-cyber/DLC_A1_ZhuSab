@@ -1,0 +1,220 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}\usepackage[utf8]{inputenc}
+\usepackage{cite,amsmath,graphicx,booktabs,xcolor,url,float,placeins,array}
+\usepackage[hidelinks]{hyperref}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\begin{document}
+\title{Leakage-Free Data Preparation and MLP-Based Intrusion Detection on CIC-IDS2017}
+\author{\IEEEauthorblockN{Sabina Turatbek \& Inzhu Zhakuova}\IEEEauthorblockA{Astana IT University, Deep Learning in Cybersecurity\\Repository: \url{https://github.com/sabik-cyber/DLC_A1_ZhuSab}}}
+\maketitle
+\begin{abstract}
+Results on the CIC-IDS2017 dataset are often inflated because copies of test flows are present in the training set. We audited the 2.83 million raw flows, removed the destination port, repaired invalid values, removed duplicates and conflicting vectors before splitting, and proved that the three splits share no feature vector. On these splits we compared logistic regression, gradient boosting and a multilayer perceptron (MLP) trained with three seeds. Gradient boosting was best on the test set, with a PR-AUC of 0.99994 and a false positive rate of 0.034\%. The MLP reached a PR-AUC of 0.99973 $\pm$ 0.00001. In a deliberately leaky pipeline, 24.4\% of the test rows had an exact copy in the training set. Nevertheless, its gradient boosting scores were not higher, because the raw data also contain contradictory labels. Bot traffic remained the weakest point, with 61.9\% recall.
+\end{abstract}
+
+\section{Introduction}
+Intrusion detection is often presented as a classification problem with an attractive headline number. A vendor may report 99.9\% accuracy, yet that number does not by itself show whether an alerting system will recognise attacks in a new network. The evaluation depends on the data, the split and the error costs.
+
+Information leakage is one source of over-optimistic evaluation. For example, if duplicate flows are placed in both the training and test sets, a model can recognise a previously seen vector instead of learning a pattern that generalises. Security-ML guidance identifies this kind of split and evaluation error as a recurring threat to credible results \cite{arp}. CIC-IDS2017 is a useful public benchmark because it contains labelled benign traffic and several attack scenarios \cite{sharafaldin}. It also has known weaknesses in traffic generation, flow construction and labelling that can affect the conclusions drawn from a model \cite{engelen}.
+
+This report audits the raw flows, repairs invalid values, removes duplicate and contradictory vectors before splitting, and verifies that the final feature vectors do not overlap between train, validation and test. We compare logistic regression, gradient boosting and a multilayer perceptron, then run a deliberately leaky pipeline to measure how copied rows change the result. The aim is to make the reported performance reproducible and to show which errors remain hidden behind a high aggregate score.
+
+\section{Data}
+\subsection{Source and size}
+We used the \texttt{MachineLearningCSV.zip} archive of CIC-IDS2017 \cite{sharafaldin}. It was downloaded from an unofficial mirror because the official server requires a registration form. All eight CSV files are byte-identical (SHA-256) to those in a second, independent mirror; the MD5 sum of the archive is \texttt{4f83860afbf29cac8163854095bf6cf7}. The data contain 2,830,743 flows with 78 features, read as \texttt{float32}. No rows were subsampled. The task is binary: BENIGN is 0 and each of the 14 attack labels is 1. Attacks make up 19.7\% of the raw rows. Fig.~\ref{fig:labels} shows that their sizes differ by four orders of magnitude, from 231,073 flows (DoS Hulk) to 11 flows (Heartbleed).
+\begin{figure}[t]\centering\includegraphics[width=\columnwidth]{figures/label_distribution.png}
+\caption{Attack labels in the raw data. The horizontal axis is logarithmic.}\label{fig:labels}\end{figure}
+
+\subsection{Audit findings}
+Table~\ref{tab:audit} summarises the audit; the breakdown per day and per label is in notebook 01.
+\begin{table}[t]\caption{Data audit}\label{tab:audit}\centering\footnotesize
+\begin{tabular}{@{}p{2.35cm}p{2.35cm}p{3.1cm}@{}}\toprule
+Finding & Value & Conclusion\\\midrule
+Exact duplicate rows & 331,200 (11.7\%) & Remove before the split\\
+Conflicting vectors & 719 (7,144 rows) & Same features, both classes\\
+The same without port & 311 (83,116 rows) & Mostly PortScan\\
+NaN / Infinity & 1,358 / 4,376 cells & Only in two rate columns\\
+Window size $=-1$ & 1.00 M and 1.44 M cells & Sentinel value, not an error\\
+Other negative values & 2,926 rows & Physically impossible\\
+Constant columns & 8 & No information\\
+Redundant columns & 14 & Keep one per group\\
+Broken label strings & 3 & Web attack labels\\\bottomrule
+\end{tabular}\end{table}
+
+Duplicates are not spread evenly. PortScan accounts for 68,111 of them and DoS Hulk for 58,224, while DDoS has only 11. The most important finding concerns the port. With all 78 features, 7,144 rows belong to vectors that carry both classes. Without \texttt{Destination Port} this number grows to 83,116, and 76,322 of these rows are PortScan. Therefore, 48\% of all PortScan flows are identical to some benign flow in everything except the port. No classifier that sees one flow at a time can separate them on the remaining features.
+
+Because values were read as \texttt{float32}, rows that differ only beyond about seven significant digits count as duplicates.
+
+\section{Method}
+\subsection{Cleaning}
+The steps were applied in a fixed order: columns, value repair, duplicates, split, fit on the training set. Table~\ref{tab:decisions} lists the decisions.
+\begin{table}[t]\caption{Cleaning decisions}\label{tab:decisions}\centering\footnotesize
+\begin{tabular}{@{}p{3cm}p{5cm}@{}}\toprule
+Decision & Reason\\\midrule
+Drop 14 redundant columns & They repeat other columns exactly\\
+Drop \texttt{Destination Port} & Attacks in this testbed use fixed ports, so a model could learn the testbed\\
+Window $-1\rightarrow$ flag and 0 & A missing window differs from a window of zero\\
+Other negatives $\rightarrow 0$ & A negative duration or length is impossible; few rows\\
+Infinity $\rightarrow$ NaN & Imputed later with the training median\\
+Repair before deduplication & Clipping may create new duplicates\\
+Drop conflicting vectors & Either label would be arbitrary\\\bottomrule
+\end{tabular}\end{table}
+
+Dropping the 311 conflicting vectors removed 83,116 rows, and deduplication removed another 548,467. The clean data contain 2,199,160 rows and 65 columns, and the attack share falls to 15.3\%. The reduction is extreme for PortScan: only 1,851 distinct vectors remain from 158,930 rows (1.2\%). If deduplication is done before the port is dropped, 299,350 duplicate vectors reappear.
+
+\subsection{Splits and leakage checks}
+The data were split 70/15/15, stratified by the original attack label, with seed 42. The preprocessing pipeline (\texttt{log1p}, median imputation, removal of constant columns, standardisation) was fitted on the training set only and leaves 64 inputs. We hashed every feature vector; no hash occurs in more than one split.
+
+We repeated the check on the final \texttt{float32} model input and found a second, less visible route for leakage. Rounding made a few hundred almost identical flows equal. We removed the affected 343 validation and 364 test rows without using their labels. After that, the overlap is 0/0/0 for both the feature vectors and the model input (Fig.~A6). The final sizes are 1,539,412 training, 329,531 validation and 329,510 test rows. A manifest with the row indices and checksums is stored with the code.
+
+\subsection{Baselines}
+All models use the same splits, inputs and class weighting. Hyperparameters were chosen by validation PR-AUC on a stratified subsample of 300,000 training rows; the final models were trained on the full training set.
+
+For logistic regression we tried $C\in\{0.01, 0.1, 1, 10, 100\}$; the validation PR-AUC ranged from 0.9693 to 0.9777, and $C=10$ was selected. For histogram gradient boosting with 300 trees we tried learning rates of 0.05, 0.1 and 0.2 with 15, 31 and 63 leaves. The differences between these nine settings are only 0.00005, so the choice (learning rate 0.05, 63 leaves) is not critical. All values are shown in Figs.~A8 and A9.
+
+Our first search had no L2 penalty. The winning setting then degraded to a validation PR-AUC of 0.9933 on the full training set, and its largest logit reached 14 million. With an L2 penalty of 1 the problem disappeared, so we kept this penalty for all settings. This decision was based on validation data only.
+
+\subsection{MLP}
+The MLP has fully connected layers with ReLU and dropout and one output logit. We tried two architectures, (128, 64) and (256, 128, 64), with dropout of 0.1 and 0.3 and learning rates of 0.001 and 0.003. The selected network is (256, 128, 64) with dropout 0.1 and learning rate 0.003 and has 57,857 parameters. It was trained with Adam, a weight decay of $10^{-5}$ and a batch size of 2,048. The loss is binary cross-entropy with \texttt{pos\_weight} $=N_{benign}/N_{attack}=5.54$, which corresponds to the balanced class weights of the baselines. Training stopped after five epochs without improvement in validation PR-AUC, or after 30 epochs, and the best checkpoint was kept. The final configuration was trained with seeds 42, 43 and 44.
+
+\section{Results}
+\subsection{Learning curves}
+Fig.~\ref{fig:curves} shows that most of the improvement happens in the first epochs, after which the validation PR-AUC changes only slightly. The best epochs were 30, 30 and 29, so early stopping did not end any of the three runs before the limit of 30 epochs. Longer training might improve the MLP slightly. The standard deviation of the validation PR-AUC between seeds is 0.00002.
+\begin{figure*}[t]\centering\includegraphics[width=.85\textwidth]{figures/learning_curves.png}
+\caption{MLP training: loss for seed 42 (left) and validation PR-AUC for three seeds (right).}\label{fig:curves}\end{figure*}
+
+\subsection{Comparison on the test set}
+The threshold of each model maximises F1 on the validation set and was applied unchanged. Gradient boosting was selected as the best model by validation PR-AUC before the test set was scored. Table~\ref{tab:test} gives the test results.
+\begin{table*}[t]\caption{Test-set results (329,510 flows). MLP: mean $\pm$ standard deviation over three seeds. Inference time excludes preprocessing (3 ms per 10,000 flows).}\label{tab:test}\centering\footnotesize
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lccccccccc@{}}\toprule
+Model & PR-AUC & F1 & Precision & Recall & FPR, \% & ROC-AUC & Accuracy & Train, s & Infer., ms/10k\\\midrule
+Logistic regression & 0.97614 & 0.9339 & 0.9395 & 0.9284 & 1.078 & 0.99571 & 0.9799 & 60 & 0.4\\
+Gradient boosting & 0.99994 & 0.9972 & 0.9981 & 0.9963 & 0.034 & 0.99999 & 0.9991 & 131 & 106.4\\
+MLP & 0.99973 $\pm$ 0.00001 & 0.9941 $\pm$ 0.0001 & 0.9955 $\pm$ 0.0003 & 0.9927 $\pm$ 0.0005 & 0.080 $\pm$ 0.006 & 0.99995 $\pm$ 0.00000 & 0.9982 $\pm$ 0.0000 & 408 & 6.7\\
+\bottomrule\end{tabular}}\end{table*}
+
+Gradient boosting is better than every MLP seed on all quality metrics. The difference in PR-AUC to the MLP mean, 0.00021, is 15 times the standard deviation between MLP seeds. However, both models are close to the ceiling of the metric, so the error counts are more informative: gradient boosting makes 281 errors on the test set, and MLP seed 42 makes 605. Logistic regression shows that the task is not linearly separable. Its PR-AUC of 0.9761 looks high, but its FPR is 1.08\%, about 31 times that of gradient boosting.
+
+The cost favours gradient boosting as well: training took 131 s, against 408 s for one MLP run on two CPU cores. The MLP is faster at inference (7 against 106 ms per 10,000 flows). Even the slower model processes 1 million flows in about 11 s, so inference speed does not decide the choice here. We recommend gradient boosting.
+
+\subsection{Errors}
+\begin{figure}[t]\centering\includegraphics[width=.72\columnwidth]{figures/confusion_matrix.png}
+\caption{Confusion matrix of gradient boosting on the test set. Percentages are row-wise.}\label{fig:cm}\end{figure}
+\begin{table}[t]\caption{Recall per attack label on the test set. Labels with fewer than 30 test flows are given as counts only.}\label{tab:recall}\centering\footnotesize
+\begin{tabular}{@{}lrccc@{}}\toprule
+Label & Flows & LR & Boosting & MLP (42)\\\midrule
+DoS Hulk & 25,903 & 95.7\% & 99.7\% & 99.4\%\\
+DDoS & 19,201 & 99.6\% & 100.0\% & 99.9\%\\
+DoS GoldenEye & 1,510 & 70.1\% & 100.0\% & 97.9\%\\
+FTP-Patator & 890 & 39.9\% & 99.7\% & 99.3\%\\
+DoS Slowhttptest & 781 & 83.6\% & 99.6\% & 99.5\%\\
+DoS slowloris & 778 & 82.9\% & 99.2\% & 99.1\%\\
+SSH-Patator & 483 & 3.7\% & 100.0\% & 93.0\%\\
+PortScan & 278 & 42.4\% & 99.3\% & 98.6\%\\
+Web Attack - Brute Force & 220 & 0.0\% & 95.0\% & 89.1\%\\
+Bot & 210 & 0.0\% & 61.9\% & 53.3\%\\
+Web Attack - XSS & 98 & 0.0\% & 92.9\% & 91.8\%\\
+Infiltration & 6 & 0/6 & 3/6 & 2/6\\
+Web Attack - SQL Injection & 3 & 0/3 & 2/3 & 0/3\\
+Heartbleed & 2 & 0/2 & 2/2 & 2/2\\
+\bottomrule\end{tabular}\end{table}
+Fig.~\ref{fig:cm} shows 185 missed attacks and 96 false alarms. Table~\ref{tab:recall} shows where the misses occur. Bot and DoS Hulk together account for 79\% of them, for different reasons. Hulk is missed rarely (99.7\% recall) but is very frequent. Bot is missed often: only 130 of 210 flows are found. Logistic regression finds no web attack and no Bot flow at all, although its overall recall is 93\%; this shows how an aggregate metric hides the failure on rare classes.
+
+We inspected a random sample of 20 misclassified flows and the medians per group. The missed attacks are mostly very short exchanges. Typical missed Bot flows last about one second, have three packets in each direction and carry only 18 bytes from the server. Benign false alarms on port 8080 have exactly the same pattern, so these two groups cannot be separated by the available features, or some of the flows are mislabelled, as reported for this dataset in \cite{engelen}. The missed Hulk flows in the sample consist of two packets without payload. Most false alarms (64 of 96) are flows to port 443; the typical ones have few packets and no payload.
+
+An FPR of 0.034\% corresponds to about 344 false alarms per million benign flows. A model that always answers BENIGN would reach 84.72\% accuracy on this test set without finding a single attack.
+
+\section{Leakage Experiment}
+The naive pipeline keeps all duplicates, fits the preprocessing on all rows and splits the raw rows at random. Variant A uses the same features as the clean pipeline, so the only change is the leak. Variant B also keeps the port. The model and its settings are unchanged. In variant A, 103,693 of 424,612 test rows (24.4\%) have an exact copy in the training set; for attacks the share is 39.8\%, and for PortScan it is 99\%. In variant B the total share is 13.8\%.
+\begin{table}[t]\caption{Naive and clean pipelines, test metrics}\label{tab:naive}\centering\footnotesize
+\begin{tabular}{@{}lccccc@{}}\toprule
+Pipeline & PR-AUC & F1 & Prec. & Recall & FPR, \%\\\midrule
+Boosting, clean & 0.99994 & 0.9972 & 0.9981 & 0.9963 & 0.034\\
+Boosting, naive A & 0.99981 & 0.9967 & 0.9957 & 0.9976 & 0.107\\
+Boosting, naive B & 0.99988 & 0.9977 & 0.9973 & 0.9981 & 0.068\\
+\midrule
+MLP (42), clean & 0.99975 & 0.9940 & 0.9959 & 0.9921 & 0.073\\
+MLP (42), naive A & 0.99925 & 0.9905 & 0.9831 & 0.9980 & 0.422\\
+\bottomrule\end{tabular}\end{table}
+
+Table~\ref{tab:naive} gives an unexpected answer. The leak does not raise the scores of gradient boosting. In variant A only recall is higher than in the clean pipeline, whereas PR-AUC, F1 and FPR are slightly worse. In variant B F1 is higher by 0.05 percentage points, but PR-AUC and FPR are worse as well. The MLP confirms this: with the leaky pipeline its recall rises, but its FPR grows from 0.073\% to 0.422\%, and rows with a copy are not classified better than rows without one. Two effects act in opposite directions. Copies in the training set make the test rows easier. At the same time, the raw data keep the vectors with contradictory labels, which no model can classify correctly in both cases: 188 of the 561 errors of variant A fall on such vectors. When they are excluded, the F1 of variant A rises to 0.9974, slightly above the clean 0.9972, and rows with a copy reach a higher F1 (0.9979) than rows without one (0.9972). For gradient boosting the direction of the effect is then the expected one, but its size is below 0.1 percentage points of F1, because even the clean task is close to the ceiling. With one split, a difference of this size may also be chance. The MLP does not follow this pattern; its naive run also stopped earlier (best epoch 9), and one seed does not allow a firm explanation.
+
+The naive numbers must not be reported, even though they are not higher. About a quarter of the test rows do not test generalisation at all, the two test sets contain different traffic (PortScan is 28\% of the naive test attacks and 0.6\% of the clean ones), and the size of the bias cannot be known without building the clean pipeline first.
+
+\section{Discussion and Limitations}
+\textbf{Removed traffic.} The clean test set excludes the vectors that carry both labels. In real traffic they exist and are common: they cover 48\% of the raw PortScan rows. The PortScan recall in Table~\ref{tab:recall} therefore describes only 278 distinct scan patterns, not the recall that a security team would observe. Detecting scans requires features that aggregate many flows, for example the number of ports contacted by one host.
+
+\textbf{Random split.} All splits come from the same five days, the same attack tools and the same network. The results show that the models recognise these attack campaigns, not that they would detect a new one. Exact duplicates are removed, but near-duplicates of the same campaign remain on both sides. A split by day or by attack family would be a harder and more realistic test.
+
+\textbf{Labels.} We did not correct the labelling errors described in \cite{engelen}. A part of the remaining errors may be errors of the labels.
+
+\textbf{Rare classes.} Heartbleed, SQL Injection and Infiltration have between 2 and 6 test flows, so we draw no conclusions about them.
+
+\textbf{Scope of the comparison.} The seeds vary only the MLP initialisation and batch order; all models share one split, so the variation due to the split is unknown. The grids are small. Times were measured on a shared two-core machine and are approximate.
+
+\textbf{Use of the test set.} The test set influenced no decision. However, the notebook was executed more than once: two earlier runs stopped for lack of memory in the leakage experiment, after the test metrics had been printed. After the first of them we changed only the memory use (an equivalent median imputer), the thread and floating-point settings, and the leakage experiment. No model setting, threshold rule or cleaning step was changed.
+
+\textbf{The vendor's claim.} Gradient boosting reaches 99.91\% accuracy on the clean test set, so 99.9\% is attainable on this dataset. The same model misses 38.1\% of Bot flows. The claim is therefore no evidence that the product would work in our network.
+
+\section{Conclusion}
+We built a pipeline in which the training, validation and test sets share no feature vector, neither before nor after preprocessing. On these data gradient boosting (PR-AUC 0.99994, F1 0.9972, FPR 0.034\%) outperforms the MLP (0.99973, 0.9941, 0.080\%) and trains about 3 times faster, so the MLP is not justified for this task. The leaky pipeline tested the model on 24.4\% copied rows but changed the F1 of gradient boosting by less than 0.1 percentage points and made the MLP slightly worse. The main obstacle to a realistic estimate is therefore not only the leak but the dataset itself: its attacks are easy to recognise within the same campaign, and its most difficult flows carry contradictory labels.
+
+\begin{thebibliography}{9}
+\bibitem{sharafaldin} I. Sharafaldin, A. H. Lashkari, and A. A. Ghorbani, ``Toward generating a new intrusion detection dataset and intrusion traffic characterization,'' in \emph{Proc. 4th Int. Conf. Information Systems Security and Privacy (ICISSP)}, Portugal, Jan. 2018.
+\bibitem{engelen} G. Engelen, V. Rimmer, and W. Joosen, ``Troubleshooting an intrusion detection dataset: the CICIDS2017 case study,'' in \emph{Proc. IEEE Security and Privacy Workshops (SPW)}, 2021, pp. 7--12, doi: 10.1109/SPW53761.2021.00009.
+\bibitem{arp} D. Arp \emph{et al.}, ``Dos and don'ts of machine learning in computer security,'' in \emph{Proc. 31st USENIX Security Symp.}, Boston, MA, 2022, pp. 3971--3988.
+\bibitem{mirror} CICIDS2017 (unofficial mirror), Hugging Face. [Online]. Available: \url{https://huggingface.co/datasets/bencorn/CICIDS2017}. Accessed: Dec. 22, 2026.
+\end{thebibliography}
+
+\clearpage\onecolumn\appendices
+\section{Evidence}
+Each figure shows a notebook cell with its code, output and execution counter.
+\renewcommand{\thefigure}{A\arabic{figure}}\setcounter{figure}{0}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.74\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A1.pdf}}
+\caption{Task 1: label distribution per day and per attack label.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.63\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A2.pdf}}
+\caption{Task 1: exact duplicates and conflicting labels.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.86\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A3.pdf}}
+\caption{Task 1: final audit table.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.82\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A4.pdf}}
+\caption{Task 2: row counts before and after deduplication.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.68\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A5.pdf}}
+\caption{Task 2: preprocessing pipeline, fit on train and transform on validation and test.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.75\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A6.pdf}}
+\caption{Task 2: overlap check between splits.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.65\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A7.pdf}}
+\caption{Task 2: split sizes and label counts per split.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.83\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A8.pdf}}
+\caption{Task 3: hyperparameter search, logistic regression.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.96\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A9.pdf}}
+\caption{Task 3: hyperparameter search, gradient boosting.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.63\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A10.pdf}}
+\caption{Task 4: model class and parameter count.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.97\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A11.pdf}}
+\caption{Task 4: training loop with early stopping.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.75\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A12.pdf}}
+\caption{Task 4: learning curves.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.71\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A13.pdf}}
+\caption{Task 4: results of the three seeds with mean and standard deviation.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.81\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A14.pdf}}
+\caption{Task 4: parameter count, training time and inference time.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.94\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A15.pdf}}
+\caption{Task 5: the only test-set evaluation, all models.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.84\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A16.pdf}}
+\caption{Task 5: confusion matrix of the best model.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.86\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A17.pdf}}
+\caption{Task 5: recall per attack label with counts.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.79\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A18.pdf}}
+\caption{Task 6: naive pipeline code.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.97\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A19.pdf}}
+\caption{Task 6: naive test rows with an exact copy in the naive training set.}\end{figure}
+\begin{figure}[H]\centering\fbox{\includegraphics[width=0.63\textwidth,height=0.86\textheight,keepaspectratio]{figures/evidence/A20.pdf}}
+\caption{Task 6: naive and clean pipelines side by side.}\end{figure}
+
+\FloatBarrier
+\section{Contributions and Disclosure}
+\textbf{Individual contributions.} Sabina Turatbek completed the technical part. She located the CIC-IDS2017 data, prepared the data pipeline, implemented and executed the detector and leakage-experiment notebooks, and produced the saved artifacts and figures. Inzhu Zhakuova completed the remaining half of the work by interpreting the outputs, writing and editing the report, answering the fifteen questions, and preparing the final formatting and submission materials. Both members reviewed the final report and checked that the reported values agree with the executed notebooks. The repository is \url{https://github.com/sabik-cyber/DLC_A1_ZhuSab}. The Git history separates the technical commit from the report and documentation commit.
+
+\textbf{Reused data.} CIC-IDS2017 \cite{sharafaldin}, downloaded from an unofficial mirror \cite{mirror}. No pretrained models were used. Libraries are listed with versions in \texttt{requirements.txt}.
+
+\textbf{Generative AI.} Generative AI was used only to help with the presentation of the already completed work. It assisted with language editing, the structure of the introduction, and the formatting of the answers and report. The team wrote the code, selected the preprocessing and model settings, ran the experiments, produced the figures, and checked the numerical results. Sabina verified the technical pipeline and notebook outputs. Inzhu verified the explanations, answers, references and final formatting. No generated text or suggestion was accepted without checking it against the project files and executed results.
+\end{document}
